@@ -14,6 +14,7 @@ struct ConsumerConfig {
   std::string grpc_bind = "0.0.0.0:50051";
   std::string http_host = "0.0.0.0";
   int http_port = 8080;
+  std::string browser_upload_url;
   std::filesystem::path data_root = "./data";
   std::filesystem::path web_root = "./web";
   std::size_t consumers = 2, queue_capacity = 5;

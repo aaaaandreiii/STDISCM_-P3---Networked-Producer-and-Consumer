@@ -48,8 +48,14 @@ if(BUILD_FULL_APP)
     PLUGIN "protoc-gen-grpc=${GRPC_CPP_PLUGIN}"
     PROTOC_OUT_DIR "${GEN_DIR}")
 
+  add_library(media_upload_client STATIC src/producer/upload.cpp)
+  target_link_libraries(media_upload_client PUBLIC media_core media_proto)
+  target_compile_options(media_upload_client PRIVATE -Wall -Wextra -Wpedantic)
   add_executable(media_producer src/producer/main.cpp)
-  target_link_libraries(media_producer PRIVATE media_core media_proto)
+  target_link_libraries(media_producer PRIVATE media_upload_client)
+  add_executable(media_web_upload src/producer/web_upload.cpp)
+  target_link_libraries(media_web_upload PRIVATE media_upload_client Drogon::Drogon)
+  target_compile_options(media_web_upload PRIVATE -Wall -Wextra -Wpedantic)
   add_executable(media_consumer
     src/consumer/main.cpp
     src/consumer/grpc_service.cpp

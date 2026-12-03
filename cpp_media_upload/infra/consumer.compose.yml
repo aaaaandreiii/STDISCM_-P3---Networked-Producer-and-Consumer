@@ -44,6 +44,8 @@ services:
       - /data
       - --web
       - /opt/mediadock/web
+      - --browser-upload-url
+      - "${BROWSER_UPLOAD_URL:-}"
       - --compress
       - "${COMPRESS:-on}"
       - --max-mb

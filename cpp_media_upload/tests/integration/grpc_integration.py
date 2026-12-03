@@ -115,7 +115,8 @@ class Suite:
 
 class Consumer:
     def __init__(self, suite, name, workers, capacity, slots, delay, *,
-                 data=None, env=None, max_mb=4, ffmpeg_timeout=20, partial_ttl_hours=24):
+                 data=None, env=None, max_mb=4, ffmpeg_timeout=20, partial_ttl_hours=24,
+                 browser_upload_url=""):
         self.suite = suite
         self.name = name
         self.workers = workers
@@ -134,6 +135,7 @@ class Consumer:
             "--c", str(workers), "--q", str(capacity), "--max-inflight", str(slots),
             "--max-mb", str(max_mb), "--compress", "off", "--ffmpeg-timeout", str(ffmpeg_timeout),
             "--partial-ttl-hours", str(partial_ttl_hours),
+            "--browser-upload-url", browser_upload_url,
         ]
         if delay:
             self.command.extend(["--demo-delay-ms", str(delay)])

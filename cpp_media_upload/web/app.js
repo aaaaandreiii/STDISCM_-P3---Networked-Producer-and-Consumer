@@ -5,9 +5,15 @@ const modal = document.getElementById('player-modal');
 const fullPlayer = document.getElementById('full-player');
 const modalTitle = document.getElementById('modal-title');
 const modalCaption = document.getElementById('modal-caption');
+const uploadButton = document.getElementById('upload-button');
+const fileInput = document.getElementById('upload-file');
+const uploadFeedback = document.getElementById('upload-feedback');
+const uploadStatus = document.getElementById('upload-status');
+const uploadProgress = document.getElementById('upload-progress');
 let videos = [];
 let lastSignature = '';
 let selectedFilter = '';
+let pendingUpload = '';
 
 function formatBytes(n) {
   if (!n) return '0 B';
@@ -108,9 +114,100 @@ function closePlayer() {
   fullPlayer.pause(); fullPlayer.removeAttribute('src'); fullPlayer.load();
   if (modal.open) modal.close();
 }
+function reportUpload(message, error = false) {
+  uploadFeedback.hidden = false;
+  uploadStatus.textContent = message;
+  uploadFeedback.classList.toggle('error', error);
+}
+async function checkUpload() {
+  const id = pendingUpload;
+  if (!id) return;
+  try {
+    const response = await fetch('/api/videos/' + encodeURIComponent(id), {cache:'no-store'});
+    if (!response.ok) return;
+    const video = await response.json();
+    if (pendingUpload !== id) return;
+    if (video.status === 'READY') {
+      pendingUpload = '';
+      reportUpload(video.filename + ' is ready to play.');
+      refresh();
+    } else if (video.status === 'FAILED') {
+      pendingUpload = '';
+      reportUpload(video.filename + ' could not be processed. ' + (video.error || ''), true);
+    }
+  } catch {
+    // Retry with the next dashboard refresh.
+  }
+}
+function sendVideo(url, file) {
+  pendingUpload = '';
+  uploadButton.disabled = true;
+  uploadProgress.hidden = false;
+  uploadProgress.value = 0;
+  reportUpload('Uploading ' + file.name + '…');
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', url);
+  xhr.responseType = 'json';
+  xhr.timeout = 16 * 60 * 1000;
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+  xhr.upload.addEventListener('progress', event => {
+    if (event.lengthComputable) uploadProgress.value = event.loaded / event.total * 100;
+  });
+  xhr.upload.addEventListener('load', () => {
+    uploadProgress.hidden = true;
+    reportUpload('File received by Producer. Waiting for Consumer…');
+  });
+  xhr.addEventListener('load', () => {
+    const result = xhr.response;
+    if (result?.result === 'QUEUED' || result?.result === 'ALREADY_ACCEPTED') {
+      pendingUpload = result.video_id;
+      reportUpload('Video accepted. Waiting for processing…');
+      checkUpload();
+    } else if (result?.result === 'DUPLICATE') {
+      reportUpload('This video is already in the library or is being processed.');
+    } else {
+      reportUpload(result?.message || 'Upload failed (HTTP ' + xhr.status + ').', true);
+    }
+  });
+  xhr.addEventListener('error', () => reportUpload('Could not reach the Producer. Check the upload connection and try again.', true));
+  xhr.addEventListener('timeout', () => reportUpload('The Producer did not respond in time.', true));
+  xhr.addEventListener('loadend', () => {
+    uploadButton.disabled = false;
+    uploadProgress.hidden = true;
+  });
+  xhr.send(file);
+}
+async function configureUpload() {
+  try {
+    const response = await fetch('/api/upload-config', {cache:'no-store'});
+    if (!response.ok) return;
+    const config = await response.json();
+    if (!config.url) return;
+    const endpoint = new URL(config.url);
+    if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) return;
+    uploadButton.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files[0];
+      fileInput.value = '';
+      if (!file || uploadButton.disabled) return;
+      if (!/\.(mp4|mov|mkv|webm)$/i.test(file.name) || file.size === 0) {
+        reportUpload('Choose a nonempty MP4, MOV, MKV, or WebM file.', true);
+      } else if (file.size > config.max_bytes) {
+        reportUpload('Choose a video smaller than ' + formatBytes(config.max_bytes) + '.', true);
+      } else {
+        sendVideo(endpoint.href, file);
+      }
+    });
+    uploadButton.hidden = false;
+  } catch (error) {
+    console.warn('Could not load browser upload configuration', error);
+  }
+}
 document.getElementById('refresh').addEventListener('click', refresh);
 document.getElementById('close-player').addEventListener('click', closePlayer);
 modal.addEventListener('close', () => { fullPlayer.pause(); fullPlayer.removeAttribute('src'); fullPlayer.load(); });
 modal.addEventListener('click', event => {if (event.target === modal) closePlayer();});
 search.addEventListener('input', event => {selectedFilter = event.target.value.trim().toLowerCase();paint();});
-refresh(); setInterval(refresh, 4000);
+configureUpload();
+refresh(); setInterval(() => { refresh(); checkUpload(); }, 4000);

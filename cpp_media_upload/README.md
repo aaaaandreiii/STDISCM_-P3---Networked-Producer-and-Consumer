@@ -110,6 +110,12 @@ Open your browser at `http://<CONSUMER_IP>:8080`:
 * **Mouse Click:** Opens the full-length video player dialog with seeking.
 * **Top Bar:** Displays real-time queue depth, active workers, dropped uploads, and duplicate statistics.
 
+### Optional browser upload
+
+The gallery can show an **Upload video** button for selecting an MP4, MOV, MKV, or WebM file from your laptop. The Producer VM accepts the file over HTTP, stages it temporarily, and streams it to the Consumer VM through the same C++ gRPC client as folder-based uploads. The button reports progress, admission errors, and when the video is ready to play.
+
+Enable the [browser upload service and SSH forwards](docs/DEPLOYMENT.md#optional-browser-uploads). The Producer can retry interrupted transfers to the Consumer. If the upload from your browser to the Producer is interrupted, select the file again.
+
 ---
 
 ## Complete Documentation Index

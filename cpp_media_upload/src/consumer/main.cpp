@@ -23,6 +23,7 @@ void usage() {
     "  --http-port PORT       HTTP port (default 8080)\n"
     "  --data PATH            Storage root (default ./data)\n"
     "  --web PATH             Frontend directory (default ./web)\n"
+    "  --browser-upload-url URL  Producer upload endpoint as seen by the browser\n"
     "  --compress on|off      FFmpeg compression (default on)\n"
     "  --max-mb N             Maximum individual upload MiB (default 512)\n"
     "  --max-inflight N       Concurrent gRPC streams (default 8, up to 1024)\n"
@@ -44,6 +45,7 @@ media::ConsumerConfig parse_args(int argc, char** argv) {
     else if (flag == "--http-port") cfg.http_port = std::stoi(value);
     else if (flag == "--data") cfg.data_root = value;
     else if (flag == "--web") cfg.web_root = value;
+    else if (flag == "--browser-upload-url") cfg.browser_upload_url = value;
     else if (flag == "--compress") {
       if (value != "on" && value != "off") throw std::invalid_argument("--compress must be on or off");
       cfg.compress = value == "on";

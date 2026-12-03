@@ -105,6 +105,12 @@ void register_http_routes(ConsumerApp& app) {
     Json::Value data; data["ok"] = true; data["service"] = "media-upload-gallery";
     callback(json_response(data));
   }, {drogon::Get});
+  drogon::app().registerHandler("/api/upload-config", [&app](const drogon::HttpRequestPtr&, Callback&& callback) {
+    Json::Value data;
+    data["url"] = app.config_.browser_upload_url;
+    data["max_bytes"] = static_cast<Json::UInt64>(app.config_.max_file_bytes);
+    callback(json_response(data));
+  }, {drogon::Get});
   drogon::app().registerHandler("/api/videos", [&app](const drogon::HttpRequestPtr&, Callback&& callback) {
     try {
       Json::Value items(Json::arrayValue);

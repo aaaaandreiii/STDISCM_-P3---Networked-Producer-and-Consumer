@@ -19,7 +19,15 @@
     <div class="intro"><div><p class="eyebrow">CONSUMER DASHBOARD</p>
       <h1>Uploaded videos<span class="period">.</span></h1>
       <p class="subtitle">Videos received over gRPC, processed by C++ workers, and ready to play.</p>
-    </div><button class="refresh" id="refresh">↻ &nbsp;Refresh</button></div>
+    </div><div class="intro-actions">
+      <button class="upload-button" id="upload-button" type="button" hidden>Upload video</button>
+      <button class="refresh" id="refresh" type="button">↻ &nbsp;Refresh</button>
+      <input id="upload-file" type="file" accept=".mp4,.mov,.mkv,.webm" hidden/>
+    </div></div>
+    <div class="upload-feedback" id="upload-feedback" hidden>
+      <p id="upload-status" role="status"></p>
+      <progress id="upload-progress" max="100" aria-label="Uploading video to the Producer" hidden></progress>
+    </div>
     <section class="metrics" aria-label="Processing statistics">
       <div class="metric"><span>Ready videos</span><strong id="ready-count">—</strong></div>
       <div class="metric"><span>Waiting queue</span><strong id="queue-count">—</strong></div>

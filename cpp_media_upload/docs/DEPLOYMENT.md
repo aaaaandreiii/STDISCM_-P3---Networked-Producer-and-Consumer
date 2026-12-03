@@ -233,6 +233,30 @@ services:
     command: ["--p", "3", "--source-root", "/samples", "--server", "${CONSUMER_PRIVATE_IP}:50051"]
 ```
 
+#### Optional browser uploads
+
+Load both images from the same release on their respective guests. Use the existing private guest addresses and run these commands from that release's app directory with the usual rootless Docker environment.
+
+On the Producer guest, set `PRODUCER_PRIVATE_IP`, `CONSUMER_PRIVATE_IP`, and the full `IMAGE_REVISION`. Start the upload service with the exact gallery origin from the laptop.
+
+```bash
+GALLERY_ORIGIN=http://127.0.0.1:18080 docker compose -f infra/producer-upload.compose.yml up -d
+```
+
+On the Consumer guest, set `CONSUMER_PRIVATE_IP` and `IMAGE_REVISION` as usual, then enable the button with the upload URL as seen by the laptop. Use the same `MAX_UPLOAD_MB` for both services (128 MiB by default).
+
+```bash
+BROWSER_UPLOAD_URL=http://127.0.0.1:18082/uploads docker compose -f infra/consumer.compose.yml up -d --wait consumer
+```
+
+On the laptop, forward both private ports through SSH. Replace the placeholder guest IPs and host credentials with your deployment values, then open `http://127.0.0.1:18080`.
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -L 18080:CONSUMER_PRIVATE_IP:8080 -L 18082:PRODUCER_PRIVATE_IP:8082 USER@HOST
+```
+
+The Producer endpoint accepts raw video bytes at `POST /uploads` from the configured browser origin. The Consumer advertises the endpoint via `GET /api/upload-config`. An empty URL hides the button. Keep the HTTP upload service on the private network behind the SSH tunnel. The standard grading demo uses the folder-based Producer and works without the optional service.
+
 ### 4.3 Mac Single-Command Orchestrator (`./demo.sh`)
 
 The Mac controller script orchestrates the two KVM guests, SSH tunneling, health probes, and demo scenarios:

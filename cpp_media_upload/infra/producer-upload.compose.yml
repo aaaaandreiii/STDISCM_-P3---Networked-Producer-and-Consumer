@@ -1,0 +1,27 @@
+name: mediadock-browser-upload
+
+services:
+  browser-upload:
+    image: "mediadock/producer:${IMAGE_REVISION:?set the full source Git commit SHA}"
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    entrypoint: ["/usr/local/bin/media_web_upload"]
+    ports:
+      - "${PRODUCER_PRIVATE_IP:?set the producer guest private IPv4 address}:${BROWSER_UPLOAD_PORT:-8082}:8082"
+    command:
+      - --bind
+      - 0.0.0.0
+      - --port
+      - "8082"
+      - --origin
+      - "${GALLERY_ORIGIN:?set the exact gallery origin as seen by the browser}"
+      - --server
+      - "${CONSUMER_PRIVATE_IP:?set the consumer guest private IPv4 address}:${GRPC_PORT:-50051}"
+      - --max-mb
+      - "${MAX_UPLOAD_MB:-128}"
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "2"

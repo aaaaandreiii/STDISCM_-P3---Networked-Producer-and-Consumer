@@ -38,14 +38,18 @@ RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
     && ctest --test-dir /build --output-on-failure --no-tests=error \
         --parallel 1 --output-junit /build/ctest.xml \
     && ! grep -q '<skipped' /build/ctest.xml \
-    && strip --strip-debug /build/media_producer /build/media_consumer
+    && strip --strip-debug /build/media_producer /build/media_web_upload /build/media_consumer
 
 FROM runtime AS producer
 
 ARG IMAGE_REVISION
 LABEL org.opencontainers.image.revision="${IMAGE_REVISION}"
 WORKDIR /opt/mediadock
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libdrogon1t64 \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/media_producer /usr/local/bin/media_producer
+COPY --from=builder /build/media_web_upload /usr/local/bin/media_web_upload
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/media_producer"]
 
