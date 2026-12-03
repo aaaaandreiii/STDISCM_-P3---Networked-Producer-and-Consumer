@@ -18,6 +18,7 @@ struct ConsumerConfig {
   std::filesystem::path web_root = "./web";
   std::size_t consumers = 2, queue_capacity = 5;
   int max_inflight = 8;
+  int partial_ttl_hours = 24;
   std::uint64_t max_file_bytes = 512ULL * 1024 * 1024;
   bool compress = true;
   int ffmpeg_timeout = 240;

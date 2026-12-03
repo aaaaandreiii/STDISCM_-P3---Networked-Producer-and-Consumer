@@ -26,6 +26,7 @@ void usage() {
     "  --compress on|off      FFmpeg compression (default on)\n"
     "  --max-mb N             Maximum individual upload MiB (default 512)\n"
     "  --max-inflight N       Concurrent gRPC streams (default 8, up to 1024)\n"
+    "  --partial-ttl-hours N  Partial upload lifetime, 1..720 (default 24)\n"
     "  --ffmpeg-timeout N     Seconds per FFmpeg process (default 240)\n"
     "  --demo-delay-ms N      DEMO ONLY: artificial worker delay (default 0)\n";
 }
@@ -50,6 +51,12 @@ media::ConsumerConfig parse_args(int argc, char** argv) {
       auto n = std::stoull(value); if (n == 0 || n > 10240) throw std::invalid_argument("--max-mb out of range");
       cfg.max_file_bytes = n * 1024ULL * 1024ULL;
     } else if (flag == "--max-inflight") cfg.max_inflight = std::stoi(value);
+    else if (flag == "--partial-ttl-hours") {
+      std::size_t used = 0;
+      cfg.partial_ttl_hours = std::stoi(value, &used);
+      if (used != value.size() || cfg.partial_ttl_hours < 1 || cfg.partial_ttl_hours > 720)
+        throw std::invalid_argument("--partial-ttl-hours out of range (1..720)");
+    }
     else if (flag == "--ffmpeg-timeout") cfg.ffmpeg_timeout = std::stoi(value);
     else if (flag == "--demo-delay-ms") cfg.demo_worker_delay_ms = std::stoi(value);
     else throw std::invalid_argument("Unknown option " + flag);

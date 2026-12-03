@@ -1,8 +1,10 @@
 #include "consumer/app.hpp"
+#include "consumer/partial_upload.hpp"
 #include "common/util.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <syncstream>
@@ -29,13 +31,42 @@ void ConsumerApp::start_workers() {
 void ConsumerApp::recover_unfinished() {
   const auto unfinished = database_.unfinished_videos();
   std::unordered_set<std::string> pending_parts;
-  for (const Video& v : unfinished) pending_parts.insert(v.temp_name);
+  for (const Video& v : unfinished) {
+    pending_parts.insert(v.temp_name);
+    if (!valid_token(v.upload_id)) continue;
+    // A crash can land between the SQLite insert and the rename into the worker path.
+    try {
+      const auto target = incoming() / v.temp_name;
+      PartialUpload partial(incoming(), v.upload_id);
+      if (!fs::exists(target) && fs::is_regular_file(fs::symlink_status(partial.path())) &&
+          fs::file_size(partial.path()) == v.original_size) {
+        std::ifstream input(partial.path(), std::ios::binary);
+        Sha256 hash;
+        hash.read_prefix(input, v.original_size);
+        if (hash.finish() == v.sha256) {
+          fs::rename(partial.path(), target);
+          log_line("recovery", "restored admitted upload temp=" + v.temp_name);
+        }
+      }
+    } catch (const std::exception& e) {
+      log_line("recovery", "cannot restore admitted upload=" + v.upload_id + " error=" + e.what());
+    }
+  }
 
   // Startup runs before gRPC listens. A generated .part outside the pending
   // rows cannot be resumed after a crash and no receiver is still writing it.
   try {
+    std::unordered_set<std::string> partial_ids;
     for (const auto& entry : fs::directory_iterator(incoming())) {
       const auto name = entry.path().filename().string();
+      for (const std::string_view suffix : {".partial", ".partial.meta", ".partial.meta.tmp"}) {
+        if (!name.ends_with(suffix)) continue;
+        const auto id = name.substr(0, name.size() - suffix.size());
+        if (!valid_token(id)) break;
+        if (suffix == ".partial.meta.tmp") fs::remove(entry.path());
+        else partial_ids.insert(id);
+        break;
+      }
       if (name.size() != 37 || !name.ends_with(".part") ||
           name.find_first_not_of("0123456789abcdef") != 32 || pending_parts.contains(name) ||
           !fs::is_regular_file(entry.symlink_status()))
@@ -45,6 +76,14 @@ void ConsumerApp::recover_unfinished() {
         log_line("recovery", "removed unreferenced upload temp=" + name);
       else if (error)
         log_line("recovery", "cannot remove upload temp=" + name + " error=" + error.message());
+    }
+    for (const auto& id : partial_ids) {
+      try {
+        PartialUpload partial(incoming(), id);
+        partial.load(std::chrono::hours(config_.partial_ttl_hours));
+      } catch (const std::exception& e) {
+        log_line("recovery", "cannot check partial upload=" + id + " error=" + e.what());
+      }
     }
   } catch (const fs::filesystem_error& error) {
     log_line("recovery", "cannot scan incoming upload temps: " + std::string(error.what()));

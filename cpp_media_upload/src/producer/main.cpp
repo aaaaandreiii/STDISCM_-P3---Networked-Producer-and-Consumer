@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <syncstream>
@@ -21,6 +22,7 @@ struct ProducerConfig {
   std::size_t p = 2;
   std::size_t chunk_bytes = 64 * 1024;
   int deadline_seconds = 1800;
+  int retries = 0;
 };
 void usage() {
   std::cout << "Usage: media_producer [options]\n"
@@ -28,7 +30,8 @@ void usage() {
     "  --source-root PATH   Folders producer_1 ... producer_p (default ./samples)\n"
     "  --server HOST:PORT   Consumer gRPC endpoint (default 127.0.0.1:50051)\n"
     "  --chunk-kb N         Upload chunk KiB, 1..256 (default 64)\n"
-    "  --deadline-sec N     Deadline per upload (default 1800)\n";
+    "  --deadline-sec N     Deadline per upload (default 1800)\n"
+    "  --retries N          Transport retries per file, 0..10 (default 0)\n";
 }
 ProducerConfig options(int argc, char** argv) {
   ProducerConfig config;
@@ -42,6 +45,12 @@ ProducerConfig options(int argc, char** argv) {
     else if (flag == "--server") config.server = val;
     else if (flag == "--chunk-kb") config.chunk_bytes = std::stoul(val) * 1024;
     else if (flag == "--deadline-sec") config.deadline_seconds = std::stoi(val);
+    else if (flag == "--retries") {
+      std::size_t used = 0;
+      config.retries = std::stoi(val, &used);
+      if (used != val.size() || config.retries < 0 || config.retries > 10)
+        throw std::invalid_argument("--retries out of range (0..10)");
+    }
     else throw std::invalid_argument("Unknown option " + flag);
   }
   if (config.p < 1 || config.p > 64 || config.chunk_bytes < 1024 || config.chunk_bytes > 256*1024 || config.deadline_seconds < 1)
@@ -49,58 +58,36 @@ ProducerConfig options(int argc, char** argv) {
   return config;
 }
 void log(const std::string& worker, const std::string& message) {
-  std::osyncstream(std::cout) << media::utc_now() << " [" << worker << "] " << message << '\n';
+  std::osyncstream(std::cout) << media::utc_now() << " [" << worker << "] " << message << std::endl;
 }
 bool video_extension(const fs::path& file) {
   std::string ext = file.extension().string();
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
   return ext == ".mp4" || ext == ".mkv" || ext == ".mov" || ext == ".webm";
 }
-void upload_one(const ProducerConfig& cfg, proto::MediaUploadService::Stub& client,
-                const std::string& producer_id, const fs::path& path) {
-  const auto bytes = fs::file_size(path);
-  if (bytes == 0) { log(producer_id, "skipping empty file " + path.string()); return; }
-  // Deterministic logical id: if an RPC reply is lost and the program is run
-  // again on the SAME unchanged source file, status lookup avoids a blind retry.
-  const auto canonical = fs::weakly_canonical(path).string();
-  const auto mtime = fs::last_write_time(path).time_since_epoch().count();
-  const std::string logical = media::sha256_hex(producer_id + "|" + canonical + "|" +
-    std::to_string(bytes) + "|" + std::to_string(mtime));
-  std::string upload_id = logical;
-  {
-    grpc::ClientContext status_ctx;
-    status_ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
-    proto::StatusRequest request; request.set_upload_id(upload_id);
-    proto::StatusReply reply;
-    auto result = client.GetUploadStatus(&status_ctx, request, &reply);
-    if (result.ok() && reply.found()) {
-      if (reply.state() != "FAILED") {
-        log(producer_id, "already recorded " + path.filename().string() +
-          " state=" + reply.state() + " video=" + reply.video_id());
-        return;
-      }
-      // Failed attempts release their hash claims. Use a different per-run
-      // attempt id so the failed historical record remains available.
-      upload_id = media::sha256_hex(logical + "|retry|" + media::random_hex());
-    }
-  }
-  std::ifstream input(path, std::ios::binary);
-  if (!input) throw std::runtime_error("Cannot read source file: " + path.string());
+grpc::Status upload_attempt(const ProducerConfig& cfg, proto::MediaUploadService::Stub& client,
+                            const proto::UploadMetadata& metadata, std::istream& input,
+                            proto::UploadReply& result) {
+  const auto& name = metadata.original_filename();
+  const auto& producer_id = metadata.producer_id();
+  const auto offset = metadata.resume_offset();
+  const auto bytes = metadata.total_size_bytes();
+  if (offset > 0)
+    log(producer_id, "resuming file=" + name + " from_byte=" + std::to_string(offset) +
+      " of " + std::to_string(bytes));
   grpc::ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(cfg.deadline_seconds));
-  proto::UploadReply result;
-  std::unique_ptr<grpc::ClientWriter<proto::UploadRequest>> stream(client.UploadVideo(&context, &result));
+  auto stream = client.UploadVideo(&context, &result);
   proto::UploadRequest header;
-  auto* meta = header.mutable_metadata();
-  meta->set_upload_id(upload_id); meta->set_producer_id(producer_id);
-  meta->set_original_filename(path.filename().string()); meta->set_total_size_bytes(bytes);
+  *header.mutable_metadata() = metadata;
   bool wrote = stream->Write(header);
   std::vector<char> buffer(cfg.chunk_bytes);
   std::uint64_t sent = 0;
-  while (wrote && input) {
-    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+  while (wrote && offset + sent < bytes) {
+    const auto remaining = bytes - offset - sent;
+    input.read(buffer.data(), static_cast<std::streamsize>(std::min<std::uint64_t>(buffer.size(), remaining)));
     const auto count = input.gcount();
-    if (count <= 0) break;
+    if (!input) { context.TryCancel(); break; }
     proto::UploadRequest packet;
     packet.set_chunk(buffer.data(), static_cast<std::size_t>(count));
     wrote = stream->Write(packet);
@@ -108,15 +95,84 @@ void upload_one(const ProducerConfig& cfg, proto::MediaUploadService::Stub& clie
   }
   stream->WritesDone();
   const auto grpc_status = stream->Finish();
+  const std::string attempt = "file=" + name + " bytes_sent=" + std::to_string(sent);
+  const std::string resumed = offset > 0 ? " resumed=true" : " resumed=false";
   if (!grpc_status.ok()) {
-    log(producer_id, "gRPC FAILED file=" + path.filename().string() +
-      " status=" + grpc_status.error_message());
+    log(producer_id, "gRPC FAILED " + attempt + " status=" + grpc_status.error_message() + resumed);
   } else {
-    log(producer_id, "upload file=" + path.filename().string() +
-      " bytes_sent=" + std::to_string(sent) +
+    log(producer_id, "upload " + attempt +
       " result=" + proto::UploadResult_Name(result.result()) +
       " video=" + result.video_id() + " queue_depth=" + std::to_string(result.queue_depth()) +
-      " message=" + result.message());
+      " message=" + result.message() + resumed);
+  }
+  return grpc_status;
+}
+
+void upload_one(const ProducerConfig& cfg, proto::MediaUploadService::Stub& client,
+                const std::string& producer_id, const fs::path& path) {
+  const auto bytes = fs::file_size(path);
+  if (bytes == 0) { log(producer_id, "skipping empty file " + path.string()); return; }
+  const auto mtime = fs::last_write_time(path);
+  const auto name = path.filename().string();
+  std::string upload_id = media::source_upload_id(producer_id, path, bytes, mtime);
+  std::optional<std::uint64_t> rejected_offset;
+  for (int attempt = 0; attempt <= cfg.retries; ++attempt) {
+    if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(250 * attempt));
+    if (fs::file_size(path) != bytes || fs::last_write_time(path) != mtime)
+      throw std::runtime_error("Source file changed during upload: " + path.string());
+
+    proto::StatusReply status;
+    for (;;) {
+      grpc::ClientContext context;
+      context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+      proto::StatusRequest request; request.set_upload_id(upload_id); request.set_include_partial(true);
+      const auto rpc = client.GetUploadStatus(&context, request, &status);
+      if (!rpc.ok()) {
+        log(producer_id, "gRPC FAILED file=" + name + " resumed=false bytes_sent=0 status=" + rpc.error_message());
+        break;
+      }
+      if (!status.found() || status.state() == "PARTIAL") {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) throw std::runtime_error("Cannot read source file: " + path.string());
+        std::uint64_t offset = 0;
+        if (status.state() == "PARTIAL") {
+          const auto received = status.received_bytes();
+          bool prefix_matches = false;
+          if (received <= bytes) {
+            media::Sha256 hash;
+            hash.read_prefix(input, received);
+            prefix_matches = hash.finish() == status.partial_sha256();
+          }
+          if (!prefix_matches)
+            log(producer_id, "partial prefix mismatch file=" + name + " restarting from byte 0");
+          else if (received == rejected_offset)
+            log(producer_id, "resume rejected file=" + name + " restarting from byte 0");
+          else
+            offset = received;
+        }
+        input.seekg(static_cast<std::streamoff>(offset));
+        if (!input) throw std::runtime_error("Cannot seek source file: " + path.string());
+        proto::UploadMetadata meta;
+        meta.set_upload_id(upload_id); meta.set_producer_id(producer_id);
+        meta.set_original_filename(name); meta.set_total_size_bytes(bytes); meta.set_resume_offset(offset);
+        proto::UploadReply reply;
+        if (!upload_attempt(cfg, client, meta, input, reply).ok()) break;
+        if (offset > 0 && reply.result() == proto::INVALID_FILE && !rejected_offset) {
+          // Recheck after a rejection. Another receiver may have advanced the prefix.
+          rejected_offset = offset;
+          continue;
+        }
+        return;
+      }
+      if (status.state() != "FAILED") {
+        log(producer_id, "already recorded " + name + " state=" + status.state() +
+          " video=" + status.video_id() + " resumed=false bytes_sent=0");
+        return;
+      }
+      // Keep failed records and use a repeatable successor so that its stream can also resume.
+      upload_id = media::sha256_hex(upload_id + "|retry|" + status.video_id());
+      rejected_offset.reset();
+    }
   }
 }
 void producer_worker(const ProducerConfig& cfg, std::size_t number,

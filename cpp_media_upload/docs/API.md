@@ -47,7 +47,7 @@ Streams a video file from producer to consumer. The stream begins with a single 
 message UploadRequest {
   oneof payload {
     UploadMetadata metadata = 1; // MUST be the first message in the stream
-    bytes chunk = 2;             // Sequential binary chunk (1 KiB - 256 KiB)
+    bytes chunk = 2;             // Sequential binary chunk (1 byte to 256 KiB)
   }
 }
 
@@ -56,6 +56,7 @@ message UploadMetadata {
   string producer_id = 2;        // Producer identifier (e.g., "producer_1")
   string original_filename = 3;  // Display filename (e.g., "nature.mp4")
   uint64 total_size_bytes = 4;   // Exact byte count of the complete file
+  uint64 resume_offset = 5;      // Starting byte offset (0 starts a fresh upload)
 }
 ```
 
@@ -77,8 +78,8 @@ message UploadReply {
 | `QUEUED` | `1` | Accepted and queued for background worker processing | Success; poll `GetUploadStatus` if needed |
 | `QUEUE_FULL` | `2` | Waiting queue at capacity (`q`); incoming upload dropped | Drop notification; retry with exponential backoff |
 | `DUPLICATE` | `3` | Byte-identical content already recorded (SHA-256 collision) | Do not retry; media already published |
-| `INVALID_FILE` | `4` | Malformed metadata, zero size, or exceeds `--max-mb` limit | Inspect file integrity; do not retry as-is |
-| `SERVER_BUSY` | `5` | Maximum concurrent gRPC streams reached (`--max-inflight`) | Transient backpressure; retry shortly |
+| `INVALID_FILE` | `4` | Invalid metadata, chunk, declared size, or resume offset | Check file and query the current offset before resuming |
+| `SERVER_BUSY` | `5` | Upload capacity reached or another stream owns the same upload ID | Retry shortly |
 | `SERVER_ERROR` | `6` | Internal disk write failure or database error | Log error and alert operator |
 | `ALREADY_ACCEPTED` | `7` | Same `upload_id` previously accepted (idempotency match) | Safe success; media already admitted |
 
@@ -92,18 +93,27 @@ Queries the current status of an upload using its client-generated `upload_id`.
 ```protobuf
 message StatusRequest {
   string upload_id = 1; // Alphanumeric upload token
+  bool include_partial = 2; // Set true when the client understands PARTIAL
 }
 ```
 
 #### Response Message: `StatusReply`
 ```protobuf
 message StatusReply {
-  bool found = 1;       // True if upload_id exists in consumer database
-  string video_id = 2;  // Server UUID
-  string state = 3;     // "QUEUED", "PROCESSING", "READY", or "FAILED"
-  string message = 4;   // Error details if state == "FAILED"
+  bool found = 1;             // True for a database record or a retained partial
+  string video_id = 2;        // Server UUID, empty for PARTIAL
+  string state = 3;           // PARTIAL, QUEUED, PROCESSING, READY, or FAILED
+  string message = 4;         // Error details if state == "FAILED"
+  uint64 received_bytes = 5;  // Committed prefix size for PARTIAL
+  string partial_sha256 = 6;  // Lowercase hex SHA-256 of that prefix
 }
 ```
+
+When a transfer ends early, the Consumer retains its committed prefix. A subsequent `GetUploadStatus` with `include_partial=true` returns `PARTIAL` for the same `upload_id`. An active stream can temporarily return gRPC `UNAVAILABLE` for its ID while it owns the partial.
+
+Compare `partial_sha256` with the hash of the first `received_bytes` bytes in the local file. If they match, send the same upload ID, producer ID, filename, and total size with `resume_offset=received_bytes`, then stream the remaining bytes. If the offset equals the total size, send metadata and close the request stream to finalize. If the prefix differs, start with `resume_offset=0` and send the entire file. The Consumer rejects a mismatched nonzero offset or mismatched metadata and preserves a valid partial for a subsequent request.
+
+The new fields use proto3 defaults when omitted. Older Producers query with `include_partial=false` and see only accepted database records. A fresh request with offset zero can replace an existing partial, so an older Producer can send the complete file. Older Consumers ignore the opt-in field and return their existing status states. `FAILED` refers to a recorded processing failure.
 
 ---
 

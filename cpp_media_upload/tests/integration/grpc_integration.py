@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 r"""Run real MediaDock processes and RPCs over isolated IPv4 loopback ports.
 
-From the app source directory after a full CMake build:
-  c++ -std=c++20 -O2 -Ibuild/generated tests/integration/grpc_client.cpp \
-    build/libmedia_proto.a $(pkg-config --cflags --libs grpc++ protobuf) \
-    -pthread -o build/media_grpc_test_client
+From the app source directory after a full CMake build with testing enabled:
   python3 tests/integration/grpc_integration.py build .demo-evidence/grpc-integration
 """
 
@@ -20,6 +17,7 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import time
@@ -46,6 +44,13 @@ def wait_for(description, condition, timeout=35):
 def file_hash(path):
     with path.open("rb") as content:
         return hashlib.file_digest(content, "sha256").hexdigest()
+
+
+def pad_mp4(path, padding):
+    with path.open("r+b") as fixture:
+        start = fixture.seek(0, os.SEEK_END)
+        fixture.write(struct.pack("!I4s", padding, b"free"))
+        fixture.truncate(start + padding)
 
 
 def port_pair():
@@ -110,7 +115,7 @@ class Suite:
 
 class Consumer:
     def __init__(self, suite, name, workers, capacity, slots, delay, *,
-                 data=None, env=None, max_mb=4, ffmpeg_timeout=20):
+                 data=None, env=None, max_mb=4, ffmpeg_timeout=20, partial_ttl_hours=24):
         self.suite = suite
         self.name = name
         self.workers = workers
@@ -128,6 +133,7 @@ class Consumer:
             "--http-port", str(self.http_port), "--data", self.data, "--web", suite.web,
             "--c", str(workers), "--q", str(capacity), "--max-inflight", str(slots),
             "--max-mb", str(max_mb), "--compress", "off", "--ffmpeg-timeout", str(ffmpeg_timeout),
+            "--partial-ttl-hours", str(partial_ttl_hours),
         ]
         if delay:
             self.command.extend(["--demo-delay-ms", str(delay)])
@@ -197,15 +203,19 @@ class Consumer:
     def rpc(self, *args):
         return self.suite.run([self.suite.cli, self.target, *args])
 
-    def upload_command(self, source, upload_id, producer, name, mode, timeout):
-        return [self.suite.cli, self.target, "upload", upload_id, producer, name, source, mode, str(timeout)]
+    def upload_command(self, source, upload_id, producer, name, mode, timeout, argument=None):
+        command = [self.suite.cli, self.target, "upload", upload_id, producer, name, source, mode, str(timeout)]
+        if argument is not None:
+            command.append(str(argument))
+        return command
 
-    def upload(self, source, upload_id, name="fixture.mp4", mode="send"):
-        return self.suite.run(self.upload_command(source, upload_id, "producer_1", name, mode, 5000))
+    def upload(self, source, upload_id, name="fixture.mp4", mode="send", argument=None, producer="producer_1"):
+        return self.suite.run(self.upload_command(source, upload_id, producer, name, mode, 5000, argument))
 
     @contextlib.contextmanager
-    def held_upload(self, source, upload_id, name="fixture.mp4", producer="producer_1", timeout=25000):
-        command = self.upload_command(source, upload_id, producer, name, "hold", timeout)
+    def held_upload(self, source, upload_id, name="fixture.mp4", producer="producer_1", timeout=25000, chunks=None):
+        mode = "hold" if chunks is None else "partial-hold"
+        command = self.upload_command(source, upload_id, producer, name, mode, timeout, chunks)
         self.suite.note("+ " + shlex.join(map(str, command)))
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as stream:
@@ -281,6 +291,13 @@ class Consumer:
 
     def incoming_empty(self):
         return not any((self.data / "incoming").iterdir())
+
+    def partial(self, upload_id, source, size):
+        with source.open("rb") as content:
+            digest = hashlib.sha256(content.read(size)).hexdigest()
+        actual = self.rpc("status", upload_id)
+        require(actual == f"status PARTIAL {size} {digest}", actual)
+        require((self.data / "incoming" / f"{upload_id}.partial").stat().st_size == size, actual)
 
 
 def queued(reply):
@@ -389,7 +406,11 @@ def duplicate_and_validation(suite, source, short_source):
         for mode, upload_id in invalid.items():
             reply = server.upload(short_source, upload_id, mode=mode)
             require(reply.startswith("upload INVALID_FILE "), f"{mode}: {reply}")
-            if mode != "send":
+            if mode == "short":
+                server.partial(upload_id, short_source, short_source.stat().st_size)
+                (server.data / "incoming" / f"{upload_id}.partial").unlink()
+                server.status(upload_id, "missing")
+            elif mode != "send":
                 server.status(upload_id, "missing")
         require(server.rpc("status", "../invalid_token") == "rpc_error 3", "Invalid token was queryable")
         require(server.incoming_empty(), "Invalid requests left temporary files")
@@ -428,6 +449,9 @@ def overload(suite, sources, primer):
         require(stats["queue_depth"] == 2, "Overload queue drained before the late validation check")
         malformed = server.upload(sources[0], "invalid_during_overload", mode="short")
         require(malformed.startswith("upload INVALID_FILE "), "Queue admission preceded stream validation")
+        server.partial("invalid_during_overload", sources[0], sources[0].stat().st_size)
+        (server.data / "incoming" / "invalid_during_overload.partial").unlink()
+        server.status("invalid_during_overload", "missing")
         # SIGTERM while work remains must drain all accepted jobs.
         require(stats["ready_total"] < len(accepted), "Overload test did not exercise shutdown during work")
         shutdown_seconds = server.stop()
@@ -448,27 +472,27 @@ def cancellation(suite, source):
         with server.held_upload(source, "cancelled") as (_, finish):
             wait_for("occupied receiver", lambda: server.stats()["active_uploads"] == 1)
             wait_for("received bytes on disk", lambda: any(
-                path.stat().st_size > 0 for path in (server.data / "incoming").glob("*.part")
+                path.stat().st_size == source.stat().st_size for path in (server.data / "incoming").glob("*.partial")
             ))
             busy = server.upload(source, "busy")
             require(busy.startswith("upload SERVER_BUSY "), busy)
             require(finish("cancel") == "rpc_error 1", "Expected CANCELLED gRPC status")
         wait_for("slot released after cancellation", lambda: server.stats()["active_uploads"] == 0)
-        server.status("cancelled", "missing")
+        server.partial("cancelled", source, source.stat().st_size)
         server.status("busy", "missing")
-        require(server.incoming_empty(), "Cancelled upload left a temporary file")
 
         with server.held_upload(source, "deadline", timeout=2000) as (_, finish):
             wait_for("deadline stream accepted", lambda: server.stats()["active_uploads"] == 1)
             wait_for("deadline slot released", lambda: server.stats()["active_uploads"] == 0)
             require(finish() == "rpc_error 4", "Expected DEADLINE_EXCEEDED gRPC status")
-        server.status("deadline", "missing")
-        require(server.incoming_empty(), "Timed-out upload left a temporary file")
+        server.partial("deadline", source, source.stat().st_size)
 
-        renewed = queued(server.upload(source, "slot_reused", name="../../nested/safe.mp4"))
+        renewed = queued(server.upload(source, "cancelled", mode="resume"))
         row, = server.ready(1)
         require(renewed == row["id"], "Released upload permit was not reusable")
-        require(row["original_filename"] == "safe.mp4", "Producer path was used as the displayed filename")
+        require(row["original_filename"] == "fixture.mp4", "Unexpected display filename")
+        require(server.upload(source, "deadline", mode="resume").startswith("upload DUPLICATE "), "Duplicate not detected")
+        require(server.incoming_empty(), "Completed resumes left temporary files")
         server.stop()
         suite.pass_case("cancel_deadline_slots", rpc_codes=[1, 4], server_busy=True, peak=server.peak)
 
@@ -480,9 +504,90 @@ def shutdown_with_open_receiver(suite, source):
             elapsed = server.stop()
             result = finish()
             require(result in ("rpc_error 1", "rpc_error 14"), f"Unexpected shutdown reply: {result}")
-        require(server.incoming_empty() and not server.rows(), "Shutdown published an incomplete upload")
+        residual = server.data / "incoming" / "open_at_shutdown.partial"
+        require(file_hash(residual) == file_hash(source) and residual.with_suffix(".partial.meta").is_file(),
+                "Shutdown did not retain the committed prefix")
+        require(not server.rows(), "Shutdown published an incomplete upload")
         require(elapsed >= 4, f"Active stream did not receive its shutdown grace period: {elapsed}s")
         suite.pass_case("shutdown_open_receiver", rpc=result, shutdown_seconds=elapsed)
+
+
+def resumable_uploads(suite, source):
+    chunk = 256 * 1024
+    for corrupt in (False, True):
+        case = "corrupt-residual" if corrupt else "resume-half"
+        path = suite.folder(case, 1, source, "movie.mp4")
+        if path.stat().st_size < 4 * chunk - 8:
+            pad_mp4(path, 4 * chunk - path.stat().st_size)
+        total = path.stat().st_size
+        chunks = max(1, round(total / (2 * chunk)))
+        prefix = chunks * chunk
+        require(0.3 < prefix / total < 0.7, f"Fixture does not stop near half: {prefix}/{total}")
+        with suite.consumer(case, workers=1, capacity=2) as server:
+            uid = server.rpc("source-id", "producer_1", path)
+            if not corrupt:
+                with server.held_upload(path, uid, path.name, chunks=chunks) as (_, finish):
+                    residual = server.data / "incoming" / f"{uid}.partial"
+                    wait_for("prefix on disk", lambda: residual.exists() and residual.stat().st_size == prefix)
+                    reply = server.upload(path, uid, name=path.name)
+                    require(reply.startswith("upload SERVER_BUSY "), reply)
+                    require(finish("cancel") == "rpc_error 1", "Expected interrupted first attempt")
+            else:
+                reply = server.upload(path, uid, name=path.name, mode="partial-stop", argument=chunks)
+                require(reply == "rpc_error 1", reply)
+            wait_for("first attempt to release stream", lambda: server.stats()["active_uploads"] == 0)
+            server.partial(uid, path, prefix)
+            require(server.rpc("status-legacy", uid) == "status missing", "Legacy client would skip a partial")
+            if not corrupt:
+                for offset, name, producer in ((prefix - 1, path.name, "producer_1"),
+                                               (prefix, "different.mp4", "producer_1"),
+                                               (prefix, path.name, "producer_2")):
+                    reply = server.upload(path, uid, name=name, mode="resume", argument=offset, producer=producer)
+                    require(reply.startswith("upload INVALID_FILE "), reply)
+                server.partial(uid, path, prefix)
+            else:
+                with (server.data / "incoming" / f"{uid}.partial").open("r+b") as residual:
+                    original = residual.read(1)
+                    residual.seek(0)
+                    residual.write(bytes([original[0] ^ 0xff]))
+            logs, replies = server.producer(case, 1)
+            sent = total if corrupt else total - prefix
+            require(len(replies) == 1 and replies[0][:2] == (sent, "QUEUED"), replies)
+            require(f"resumed={str(not corrupt).lower()}" in logs, logs)
+            if corrupt:
+                require("partial prefix mismatch" in logs, logs)
+            else:
+                require(f"resuming file={path.name} from_byte={prefix} of {total}" in logs, logs)
+            row, = server.ready(1)
+            require(row["sha256"] == file_hash(path), row)
+            wait_for("partial cleanup", server.incoming_empty)
+            suite.pass_case(case, bytes_received_first=prefix, bytes_sent_second=sent, total=total, sha256=row["sha256"])
+
+
+def expired_partials(suite, source):
+    data = suite.work / "partial-expiration"
+    with suite.consumer("expire-prime", workers=1, capacity=2, data=data) as server:
+        for uid in ("expired", "valid"):
+            require(server.upload(source, uid, mode="partial-stop") == "rpc_error 1", uid)
+        server.stop()
+    incoming = data / "incoming"
+    sidecar = incoming / "expired.partial.meta"
+    fields, _, received = sidecar.read_text().rsplit(maxsplit=2)
+    sidecar.write_text(f"{fields} {int(time.time()) - 7200} {received}\n")
+    (incoming / "orphan.partial").write_bytes(b"orphan")
+    (incoming / "dangling.partial.meta").write_text(sidecar.read_text())
+    with (incoming / "valid.partial").open("ab") as partial:
+        partial.write(b"uncommitted tail")
+    with suite.consumer("expire-restart", workers=1, capacity=2, data=data, partial_ttl_hours=1) as server:
+        require({p.name for p in incoming.iterdir()} == {"valid.partial", "valid.partial.meta"},
+                list(incoming.iterdir()))
+        server.partial("valid", source, 256 * 1024)
+        server.status("expired", "missing")
+        require(server.rpc("status-legacy", "valid") == "status missing", "Legacy query saw a partial")
+        queued(server.upload(source, "valid"))
+        server.ready(1)
+        wait_for("legacy upload cleanup", server.incoming_empty)
+        suite.pass_case("partial_expiration", expired_removed=True, orphans_removed=True, torn_write_trimmed=True)
 
 
 def main():
@@ -503,6 +608,8 @@ def main():
             overload(suite, short_sources, long_source)
             cancellation(suite, short_sources[0])
             shutdown_with_open_receiver(suite, short_sources[0])
+            resumable_uploads(suite, long_source)
+            expired_partials(suite, long_source)
         except Exception as error:
             suite.report["error"] = str(error)
             raise

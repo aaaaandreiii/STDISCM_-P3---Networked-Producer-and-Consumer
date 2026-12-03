@@ -11,17 +11,17 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
 import sqlite3
-import struct
 import subprocess
 import tempfile
 import time
 import traceback
 
-from grpc_integration import Suite, file_hash, queued, require, wait_for
+from grpc_integration import Suite, file_hash, pad_mp4, queued, require, wait_for
 
 
 def saturated_receivers(suite, sources):
@@ -44,6 +44,9 @@ def saturated_receivers(suite, sources):
             second = queued(finishes[1]())
         rows = server.ready(2)
         require({row["id"] for row in rows} == {replacement, second}, str(rows))
+        server.partial("held_0", sources[0], sources[0].stat().st_size)
+        require(server.upload(sources[0], "held_0", mode="resume").startswith("upload QUEUED "), "Slot did not resume")
+        server.ready(3)
         wait_for("receiver temp cleanup", server.incoming_empty)
         server.stop()
         suite.pass_case("G09", max_inflight=2, busy=len(results), ready=len(rows), peak=server.peak)
@@ -77,7 +80,7 @@ def bounded_load(suite, sources):
 
 
 def receive_partial(server, size):
-    for path in (server.data / "incoming").glob("*.part"):
+    for path in (server.data / "incoming").glob("*.partial"):
         try:
             received = path.stat().st_size
         except FileNotFoundError:
@@ -91,11 +94,7 @@ def interrupted_producer(suite, source):
     # A sparse MP4 free box keeps encode costs low while providing enough chunks
     # to observe the actual producer and kill it mid-transfer.
     path = suite.folder("interrupt", 1, source, "movie.mp4")
-    padding = 16 * 1024 * 1024
-    with path.open("r+b") as fixture:
-        start = fixture.seek(0, os.SEEK_END)
-        fixture.write(struct.pack("!I4s", padding, b"free"))
-        fixture.truncate(start + padding)
+    pad_mp4(path, 16 * 1024 * 1024)
     size = path.stat().st_size
     with suite.consumer("interrupt", workers=1, capacity=2, max_mb=32) as server:
         command = [
@@ -119,16 +118,57 @@ def interrupted_producer(suite, source):
                         process.kill()
                         process.wait()
         require(code == -signal.SIGTERM, f"Unexpected producer exit: {code}")
-        wait_for("interrupted producer receiver cleanup",
-                 lambda: server.stats()["active_uploads"] == 0 and server.incoming_empty())
+        wait_for("interrupted producer receiver release", lambda: server.stats()["active_uploads"] == 0)
+        uid = server.rpc("source-id", "producer_1", path)
+        _, state, received, _ = server.rpc("status", uid).split()
+        received = int(received)
+        require(state == "PARTIAL" and 0 < received < size, (state, received))
+        server.partial(uid, path, received)
         require(not server.rows() and not list((server.data / "uploads").iterdir()),
                 "Interrupted transfer published a job")
-        _, replies = server.producer("interrupt", 1, log_name="interrupted-retry")
-        require(len(replies) == 1 and replies[0][:2] == (size, "QUEUED"), str(replies))
+        log, replies = server.producer("interrupt", 1, log_name="interrupted-retry")
+        require(len(replies) == 1 and replies[0][:2] == (size - received, "QUEUED"), str(replies))
+        require("resumed=true" in log, log)
         row, = server.ready(1)
         require(row["sha256"] == file_hash(path), f"Retry content was corrupted: {row}")
         server.stop()
         suite.pass_case("R02", partial_bytes=received, source_bytes=size, retry=row["id"])
+
+
+def automatic_retry(suite, source):
+    path = suite.folder("transport-retry", 1, source, "movie.mp4")
+    pad_mp4(path, 2 * 1024 * 1024)
+    size = path.stat().st_size
+    with suite.consumer("transport-retry", workers=1, capacity=2) as server:
+        command = [suite.build / "media_producer", "--p", "1", "--source-root", path.parent.parent,
+                   "--server", server.target, "--chunk-kb", "1", "--deadline-sec", "3", "--retries", "3"]
+        suite.note("+ " + shlex.join(map(str, command)))
+        log_path = suite.evidence / "transport-retry-producer.log"
+        with log_path.open("w") as output, subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT) as process:
+            try:
+                deadline = time.monotonic() + 2
+                while not receive_partial(server, size):
+                    require(process.poll() is None and time.monotonic() < deadline,
+                            "Producer finished before observing a partial upload")
+                    time.sleep(0.002)
+                server.process.send_signal(signal.SIGSTOP)
+                try:
+                    wait_for("Producer stream deadline", lambda: "gRPC FAILED" in log_path.read_text(), timeout=5)
+                finally:
+                    server.process.send_signal(signal.SIGCONT)
+                require(process.wait(15) == 0, "Automatic retry Producer failed")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        log = log_path.read_text()
+        match = re.search(r"resuming file=movie\.mp4 from_byte=(\d+) of (\d+)", log)
+        require(match is not None and "resumed=true" in log, log)
+        offset, total = map(int, match.groups())
+        require(0 < offset < size == total and f"bytes_sent={size - offset} result=QUEUED" in log, log)
+        row, = server.ready(1)
+        require(row["sha256"] == file_hash(path), row)
+        suite.pass_case("transport_retry", resumed_from=offset, bytes_sent=size - offset, total=size)
 
 
 def published_hashes(server, video_id):
@@ -140,6 +180,9 @@ def published_hashes(server, video_id):
 
 def persistent_recovery(suite, sources):
     data = suite.work / "persistent-data"
+    incomplete = suite.folder("consumer-crash", 1, sources[4], "movie.mp4")
+    pad_mp4(incomplete, 512 * 1024)
+    prefix = 256 * 1024
     with suite.consumer("persist-original", workers=1, capacity=3, data=data, delay=1000) as server:
         existing = queued(server.upload(sources[0], "existing_ready"))
         server.ready(1)
@@ -171,13 +214,11 @@ def persistent_recovery(suite, sources):
         missing = queued(server.upload(sources[3], "missing_part"))
         server.status("waiting", "QUEUED", waiting)
         server.status("missing_part", "QUEUED", missing)
-        with server.held_upload(sources[4], "incomplete"):
-            wait_for("open upload at crash", lambda: server.stats()["active_uploads"] == 1)
-            def orphan_part():
-                return next((file for file in (data / "incoming").glob("*.part")
-                             if file.stem not in (processing, waiting, missing)), None)
-
-            orphan = wait_for("an uncommitted .part file", orphan_part)
+        uid = server.rpc("source-id", "producer_1", incomplete)
+        with server.held_upload(incomplete, uid, name=incomplete.name, chunks=1):
+            checkpoint = data / "incoming" / f"{uid}.partial.meta"
+            wait_for("first partial chunk checkpoint", lambda: checkpoint.exists() and
+                     checkpoint.read_text().split()[-1] == str(prefix))
             server.status("processing", "PROCESSING", processing)
             server.process.kill()
             code = server.process.wait(5)
@@ -185,6 +226,8 @@ def persistent_recovery(suite, sources):
             require(code == -signal.SIGKILL, f"Unexpected crash test exit: {code}")
     # Emulate missing input for one recorded item on this disposable test volume.
     (data / "incoming" / f"{missing}.part").unlink()
+    orphan = data / "incoming" / ("1" * 32 + ".part")
+    orphan.write_bytes(b"pre-resume unreferenced temp")
     operator_note = data / "incoming" / "operator-note.part"
     operator_note.write_text("test fixture outside application filename format")
     operator_link = data / "incoming" / ("0" * 32 + ".part")
@@ -195,7 +238,12 @@ def persistent_recovery(suite, sources):
         require(all(file_hash(data / path) == expected for path, expected in originals.items()),
                 "Recovery changed earlier READY assets")
         server.status("missing_part", "FAILED", missing)
-        server.status("incomplete", "missing")
+        server.partial(uid, incomplete, prefix)
+        log, replies = server.producer("consumer-crash", 1)
+        require(len(replies) == 1 and replies[0][:2] == (incomplete.stat().st_size - prefix, "QUEUED"), replies)
+        require(f"resuming file={incomplete.name} from_byte={prefix}" in log and "resumed=true" in log, log)
+        resumed = next(row for row in server.ready(5) if row["upload_id"] == uid)
+        require(resumed["sha256"] == file_hash(incomplete), resumed)
         failed, = [row for row in server.rows() if row["state"] == "FAILED"]
         require("missing original temporary file" in failed["error"], str(failed))
         with contextlib.closing(sqlite3.connect(data / "metadata.db", timeout=1)) as database:
@@ -209,7 +257,8 @@ def persistent_recovery(suite, sources):
         require(all(f"requeued video={video}" in log for video in (processing, waiting)) and
                 f"removed unreferenced upload temp={orphan.name}" in log,
                 f"Missing recovery log in {server.log}")
-        suite.pass_case("R03", requeued=2, missing_failed=1, orphan_removed=True, sqlite="ok")
+        suite.pass_case("R03", requeued=2, missing_failed=1, orphan_removed=True, sqlite="ok",
+                        resumed_from=prefix, bytes_sent=replies[0][0], sha256=resumed["sha256"])
 
 
 def unwritable_storage(suite, source):
@@ -284,6 +333,7 @@ def main():
             suite.folder("unwritable-input", 1, sources[0], "movie.mp4")
             cases = (
                 (saturated_receivers, sources), (bounded_load, sources), (interrupted_producer, sources[0]),
+                (automatic_retry, sources[0]),
                 (persistent_recovery, sources), (unwritable_storage, sources[0]), (worker_failures, sources[0]),
             )
             for case, wanted in cases:

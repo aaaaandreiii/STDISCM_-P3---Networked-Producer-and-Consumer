@@ -91,11 +91,17 @@ sequenceDiagram
     participant U as Web Browser (Host)
 
     Note over P,G: Phase 1: Client-Streaming Ingestion
-    P->>G: UploadVideo(UploadMetadata)
+    P->>G: GetUploadStatus(upload_id, include_partial=true)
+    opt Retained partial found
+        G-->>P: PARTIAL, committed byte count, SHA-256 of prefix
+        P->>P: Verify local prefix and seek to offset
+    end
+    P->>G: UploadVideo(UploadMetadata with resume_offset)
+    G->>S: Rehash retained prefix when resuming
     loop Stream Binary Chunks (64 KiB)
         P->>G: UploadVideo(bytes chunk)
-        G->>S: Write chunk to data/incoming/<id>.part
-        G->>S: Update OpenSSL SHA-256 digest
+        G->>S: Append to incoming/<upload_id>.partial and flush
+        G->>S: Checkpoint committed bytes and update SHA-256
     end
 
     Note over G,A: Phase 2: Serialized Admission & Queueing
@@ -104,13 +110,14 @@ sequenceDiagram
     alt Duplicate SHA-256 Match Found
         A-->>G: Status = DUPLICATE
         G-->>P: UploadReply(DUPLICATE)
-        G->>S: Delete temporary .part file
+        G->>S: Delete partial and sidecar
     else Queue is Full (queue_.size() >= q)
         A-->>G: Status = QUEUE_FULL
         G-->>P: UploadReply(QUEUE_FULL)
-        G->>S: Delete temporary .part file
+        G->>S: Delete partial and sidecar
     else Admission Approved
         A->>DB: INSERT into videos (state='QUEUED')
+        A->>S: Rename partial to incoming/<video_id>.part
         A->>Q: try_push(VideoDescriptor)
         A-->>G: Status = QUEUED
         G-->>P: UploadReply(QUEUED, video_id, queue_depth)
@@ -155,11 +162,14 @@ Every video uploaded to MediaDock undergoes deterministic state transitions mana
 
 ```mermaid
 stateDiagram-v2
-    [*] --> IN_FLIGHT: gRPC Stream Initiated\n(Writing to incoming/<id>.part)
+    [*] --> IN_FLIGHT: gRPC stream opens
+    IN_FLIGHT --> PARTIAL: Transfer interrupted
+    PARTIAL --> IN_FLIGHT: Verified prefix resumes
+    PARTIAL --> [*]: Retention expires
     
     IN_FLIGHT --> DROPPED_FULL: Queue Depth == q\n(admission check fails)
     IN_FLIGHT --> REJECTED_DUP: SHA-256 Collision\n(active hash match)
-    IN_FLIGHT --> REJECTED_INVALID: Corrupt Metadata / Size Mismatch
+    IN_FLIGHT --> REJECTED_INVALID: Invalid metadata or chunk
     IN_FLIGHT --> QUEUED: Admission Passed\n(DB insert + pushed to FIFO)
 
     DROPPED_FULL --> [*]: Temporary File Purged\n(QUEUE_FULL returned to producer)
@@ -174,6 +184,10 @@ stateDiagram-v2
     FAILED --> [*]: Retained in DB for auditing
     READY --> [*]: Visible in Web Gallery\nAvailable for streaming
 ```
+
+Each upload ID has a single active receiver. A partial uses `incoming/<upload_id>.partial` and an atomically replaced `.partial.meta` sidecar. The sidecar stores the producer ID, original filename, declared size, creation time, and committed byte count. Each checkpoint follows a successful chunk flush. Startup and status lookup trim bytes beyond the checkpoint left by an interrupted write. Startup removes invalid, orphaned, and expired partials and keeps valid pairs. The lifetime starts with the initial partial and defaults to 24 hours (`--partial-ttl-hours`, range 1–720).
+
+The Consumer rehashes the committed prefix into a fresh OpenSSL context before appending the remainder. The completed digest covers the entire original file, so the existing admission mutex, duplicate checks, and waiting queue apply as before. SQLite records a job at admission. If the Consumer stops between that insert and the file rename, startup verifies the retained bytes against the recorded digest before restoring the worker input.
 
 ---
 

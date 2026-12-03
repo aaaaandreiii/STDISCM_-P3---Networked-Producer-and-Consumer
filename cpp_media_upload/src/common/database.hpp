@@ -26,6 +26,7 @@ class Database {
   std::vector<Video> unfinished_videos();
   // Returns false for UNIQUE constraints only; throws for other DB errors.
   bool insert_queued(const Video& video);
+  void remove_queued(const std::string& id);
   void mark_processing(const std::string& id);
   void mark_ready(const std::string& id, std::uint64_t final_size, bool compressed);
   void mark_failed(const std::string& id, const std::string& error);

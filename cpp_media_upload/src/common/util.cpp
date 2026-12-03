@@ -39,6 +39,35 @@ std::string sha256_hex(std::string_view text) {
     throw std::runtime_error("SHA-256 digest failed");
   return hex(digest, len);
 }
+std::string source_upload_id(const std::string& producer_id, const std::filesystem::path& path,
+                            std::uint64_t bytes, std::filesystem::file_time_type mtime) {
+  return sha256_hex(producer_id + "|" + std::filesystem::weakly_canonical(path).string() + "|" +
+    std::to_string(bytes) + "|" + std::to_string(mtime.time_since_epoch().count()));
+}
+Sha256::Sha256() : hash_(EVP_MD_CTX_new(), EVP_MD_CTX_free) {
+  if (!hash_ || EVP_DigestInit_ex(hash_.get(), EVP_sha256(), nullptr) != 1)
+    throw std::runtime_error("SHA-256 initialization failed");
+}
+void Sha256::update(std::string_view bytes) {
+  if (EVP_DigestUpdate(hash_.get(), bytes.data(), bytes.size()) != 1)
+    throw std::runtime_error("SHA-256 update failed");
+}
+void Sha256::read_prefix(std::istream& input, std::uint64_t bytes) {
+  std::array<char, 64 * 1024> buffer;
+  while (bytes > 0) {
+    const auto count = std::min<std::uint64_t>(bytes, buffer.size());
+    if (!input.read(buffer.data(), static_cast<std::streamsize>(count)))
+      throw std::runtime_error("Cannot read SHA-256 prefix");
+    update(std::string_view(buffer.data(), count));
+    bytes -= count;
+  }
+}
+std::string Sha256::finish() {
+  unsigned char digest[EVP_MAX_MD_SIZE]{}; unsigned int len = 0;
+  if (EVP_DigestFinal_ex(hash_.get(), digest, &len) != 1)
+    throw std::runtime_error("Final SHA-256 failed");
+  return hex(digest, len);
+}
 std::string safe_filename(const std::string& name) {
   const auto base = std::filesystem::path(name).filename().string();
   std::string out; out.reserve(std::min<std::size_t>(base.size(), 200));

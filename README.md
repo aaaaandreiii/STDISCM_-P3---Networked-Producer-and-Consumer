@@ -99,6 +99,8 @@ STDISCM PS3/
 
 For the two-VM demo, complete the [one-time Acer setup](cpp_media_upload/docs/VM_SETUP.md) and configure `.env.demo` using the [Mac quickstart](cpp_media_upload/docs/DEMO_QUICKSTART.md). From `cpp_media_upload/`, run `./demo.sh`. The Mac opens the gallery through the managed localhost tunnel. Run `./demo.sh stop` when finished to release both VMs and preserve the uploaded videos.
 
+Interrupted uploads resume from the verified byte offset when you rerun the Producer with the same source file. See the [Producer commands and SSH upload setup](cpp_media_upload/README.md#2-launch-producer-ingestion-vm-1).
+
 | Document | Primary Audience | Core Focus |
 |---|---|---|
 | [**`cpp_media_upload/docs/DEMO_QUICKSTART.md`**](cpp_media_upload/docs/DEMO_QUICKSTART.md) | Operators, Evaluators | Mac demo execution, `./demo.sh` commands, and environment setup |

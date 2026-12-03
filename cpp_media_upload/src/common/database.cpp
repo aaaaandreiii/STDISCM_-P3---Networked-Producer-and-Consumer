@@ -108,6 +108,11 @@ bool Database::insert_queued(const Video& v) {
   if (rc == SQLITE_CONSTRAINT || rc == SQLITE_CONSTRAINT_UNIQUE || rc == SQLITE_CONSTRAINT_PRIMARYKEY) return false;
   throw std::runtime_error(sqlite3_errmsg(db_));
 }
+void Database::remove_queued(const std::string& id) {
+  std::lock_guard lock(mutex_);
+  Statement st(db_, "DELETE FROM videos WHERE id=? AND state='QUEUED'"); st.text(1,id);
+  if (sqlite3_step(st.s)!=SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db_));
+}
 void Database::mark_processing(const std::string& id) {
   std::lock_guard lock(mutex_);
   Statement st(db_, "UPDATE videos SET state='PROCESSING' WHERE id=?"); st.text(1,id);

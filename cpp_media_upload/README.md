@@ -90,8 +90,19 @@ ctest --test-dir build --output-on-failure
   --p 2 \
   --source-root ./samples \
   --server <CONSUMER_IP>:50051 \
-  --chunk-kb 64
+  --chunk-kb 64 \
+  --retries 3
 ```
+
+Place videos under `samples/producer_1`, `samples/producer_2`, and so on. If a transfer is interrupted, rerun the Producer with the same file in the same location. It verifies the Consumer's saved prefix and logs `resuming file=… from_byte=… of …`. The upload result reports `bytes_sent` for that attempt and `resumed=true/false`. `--retries` defaults to `0` and accepts `0..10` automatic transport retries. The Consumer retains partials for 24 hours by default, configurable with `--partial-ttl-hours 1..720`.
+
+From a device that can SSH to the Consumer's host, forward the private gRPC and gallery ports locally. Replace `HOST` and `CONSUMER_PRIVATE_IP` with your deployment values.
+
+```bash
+ssh -NT -L 50051:CONSUMER_PRIVATE_IP:50051 -L 18080:CONSUMER_PRIVATE_IP:8080 USER@HOST
+```
+
+In a second terminal, run the Producer with `--server 127.0.0.1:50051` and visit `http://127.0.0.1:18080` after the job reaches `READY`.
 
 ### 3. Access Web Gallery
 Open your browser at `http://<CONSUMER_IP>:8080`:

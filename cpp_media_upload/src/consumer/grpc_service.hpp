@@ -2,6 +2,7 @@
 #include "consumer/app.hpp"
 #include "media.grpc.pb.h"
 #include <grpcpp/grpcpp.h>
+#include <unordered_set>
 namespace media {
 class UploadService final : public mediaupload::v1::MediaUploadService::Service {
  public:
@@ -17,5 +18,7 @@ class UploadService final : public mediaupload::v1::MediaUploadService::Service 
       mediaupload::v1::HealthReply* reply) override;
  private:
   ConsumerApp& app_;
+  std::mutex uploads_mutex_;
+  std::unordered_set<std::string> active_upload_ids_;
 };
 }
